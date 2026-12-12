@@ -3,9 +3,7 @@
 Video Beam will not download a link whose site is listed here. One site per line. A line that starts with # is a note. Subdomains count: `music.youtube.com` matches `youtube.com`.
 
 # Video sites that do not allow third-party downloads
-youtube.com
-youtu.be
-youtube-nocookie.com
+
 googlevideo.com
 netflix.com
 disneyplus.com

@@ -146,7 +146,7 @@ $script:AudioArchiveFile = Join-Path $script:AppDir 'audio-history.txt'
 $script:UpdateRepo = 'video_beam'
 $script:UpdateAsset = 'video_beam.exe'
 $script:UpdateProduct = 'Video Beam'
-$script:UpdateFallback = '1.0.4'
+$script:UpdateFallback = '1.0.5'
 $script:UpdateOffer = $null
 $script:UpdateClosing = $false
 
@@ -564,6 +564,8 @@ function Get-YtArguments {
         [string]$Resolution = 'best',
         [bool]$AudioOnly = $false,
         [string]$ClipStamp = '',
+        [string]$ClipSection = '',
+        [string]$CookiesFromBrowser = '',
         [switch]$NoContinue
     )
     $template = '%(title).80s [%(id)s].%(ext)s'
@@ -634,6 +636,15 @@ function Get-YtArguments {
     }
     if ($NoContinue) {
         $parts.Add('--no-continue')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($CookiesFromBrowser)) {
+        $parts.Add('--cookies-from-browser')
+        $parts.Add($CookiesFromBrowser.Trim())
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ClipSection)) {
+        # Fetch that time range. Downloading the whole file is not the clip.
+        $parts.Add('--download-sections')
+        $parts.Add($ClipSection)
     }
     $parts.Add('-a')
     $parts.Add($BatchFile)
@@ -773,6 +784,7 @@ function Load-Settings {
         AudioOnly = $false
         DownloadsFolder = ''
         UpdatePrompt = ''
+        CookieBrowser = ''
     }
     if (-not (Test-Path -LiteralPath $script:SettingsPath)) { return $defaults }
     try {
@@ -786,6 +798,12 @@ function Load-Settings {
         if ($null -ne $json.audioOnly) { $defaults.AudioOnly = [bool]$json.audioOnly }
         if ($json.downloadsFolder) { $defaults.DownloadsFolder = [string]$json.downloadsFolder }
         if ($json.updatePrompt) { $defaults.UpdatePrompt = [string]$json.updatePrompt }
+        if ($json.cookieBrowser) {
+            $savedBrowser = [string]$json.cookieBrowser
+            if ($savedBrowser -match '^(edge|chrome|firefox|brave|vivaldi|opera)$') {
+                $defaults.CookieBrowser = $savedBrowser
+            }
+        }
     } catch {
     }
     return $defaults
@@ -818,6 +836,7 @@ function Save-Settings {
         audioOnly = [bool]$script:AudioCheck.Checked
         downloadsFolder = [string]$script:DownloadsDir
         updatePrompt = [string]$script:UpdatePrompt
+        cookieBrowser = [string]$script:CookieBrowser
     }
     $json = $obj | ConvertTo-Json
     $utf8 = New-Object System.Text.UTF8Encoding $true
@@ -1198,7 +1217,8 @@ function Receive-Line([string]$line) {
         $script:LivePercent = -1
         $script:LiveDetail = ''
         Set-Progress 0
-        Set-Status "Starting  $($script:CurrentName)" 'busy'
+        if ($script:ActiveClip) { Set-Status 'Saving the clip' 'busy' }
+        else { Set-Status "Starting  $($script:CurrentName)" 'busy' }
         if ($script:DetailedCheck.Checked) { Write-Activity $line 'dim' }
         return
     }
@@ -1207,11 +1227,24 @@ function Receive-Line([string]$line) {
         if ($script:DetailedCheck.Checked) { Write-Activity $line 'dim' }
         return
     }
+    if ($line -match 'Extracting URL:\s*(\S+)') {
+        $script:LastExtractUrl = $Matches[1].Trim()
+    }
     if ($line.StartsWith('ERROR:')) {
+        if (Test-MembersOnlyLine $line) { Add-MembersOnlyUrl $line }
         $script:Failed++
         $script:JobHadError = $true
-        Write-Activity $line 'err'
-        Set-Status 'A video failed. The rest will continue.' 'err'
+        if ($line -match 'Could not copy Chrome cookie database') {
+            $browserName = 'That browser'
+            foreach ($browser in @(Get-LoginBrowsers)) {
+                if ([string]$browser.Id -eq [string]$script:CookieBrowser) { $browserName = [string]$browser.Name }
+            }
+            Write-Activity "$browserName is open, so its login could not be read." 'err'
+            Set-Status 'The browser is open. The rest will continue.' 'err'
+        } else {
+            Write-Activity $line 'err'
+            Set-Status 'A video failed. The rest will continue.' 'err'
+        }
         return
     }
     if ($line.StartsWith('WARNING:')) {
@@ -1253,6 +1286,246 @@ function Update-LiveProgress {
     if ($eta -and $eta -ne 'Unknown') { $bits.Add("ETA $eta") }
     if ($script:CurrentName) { $bits.Add([string]$script:CurrentName) }
     Set-Status ($bits -join '   ') 'busy'
+}
+
+function Test-MembersOnlyLine([string]$line) {
+    if ([string]::IsNullOrWhiteSpace($line)) { return $false }
+    return $line -match '(?i)members-only|members only|member''s only|channel''s members'
+}
+
+function Add-MembersOnlyUrl([string]$line) {
+    $url = ''
+    if ($script:LastExtractUrl) { $url = [string]$script:LastExtractUrl }
+    elseif ($line -match '\[youtube\]\s+([A-Za-z0-9_-]{6,})\s*:') {
+        $url = 'https://www.youtube.com/watch?v=' + $Matches[1]
+    }
+    if ([string]::IsNullOrWhiteSpace($url)) { return }
+    if (-not $script:MemberUrls) { $script:MemberUrls = New-Object System.Collections.Generic.List[string] }
+    foreach ($have in $script:MemberUrls) {
+        if ($have -eq $url) { return }
+    }
+    [void]$script:MemberUrls.Add($url)
+}
+
+function Get-LoginBrowsers {
+    $found = New-Object System.Collections.Generic.List[object]
+    $candidates = @(
+        @{ Id = 'edge'; Name = 'Microsoft Edge'; Path = (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\User Data') },
+        @{ Id = 'chrome'; Name = 'Google Chrome'; Path = (Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data') },
+        @{ Id = 'firefox'; Name = 'Firefox'; Path = (Join-Path $env:APPDATA 'Mozilla\Firefox') },
+        @{ Id = 'brave'; Name = 'Brave'; Path = (Join-Path $env:LOCALAPPDATA 'BraveSoftware\Brave-Browser\User Data') },
+        @{ Id = 'vivaldi'; Name = 'Vivaldi'; Path = (Join-Path $env:LOCALAPPDATA 'Vivaldi\User Data') },
+        @{ Id = 'opera'; Name = 'Opera'; Path = (Join-Path $env:APPDATA 'Opera Software\Opera Stable') }
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate.Path -and (Test-Path -LiteralPath $candidate.Path)) {
+            $found.Add([pscustomobject]$candidate)
+        }
+    }
+    return ,@($found.ToArray())
+}
+
+function Get-LoginBrowserId($Browsers, [int]$Index) {
+    $list = @($Browsers)
+    if ($Index -lt 0 -or $Index -ge $list.Count) { return '' }
+    return [string]$list[$Index].Id
+}
+
+function Show-MemberLogin {
+    param([int]$Count, $Browsers)
+    if ($script:SmokeTest) { return '' }
+    $list = @($Browsers)
+    if ($list.Count -eq 0) { return '' }
+    $ids = @($list | ForEach-Object { [string]$_.Id })
+    $form = New-Object Windows.Forms.Form
+    $form.Text = 'Video Beam'
+    $form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::FixedDialog
+    $form.StartPosition = [Windows.Forms.FormStartPosition]::CenterParent
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.ShowInTaskbar = $false
+    $form.ClientSize = New-Object Drawing.Size(460, 230)
+    $form.Font = $script:FontUi
+    $form.BackColor = [Drawing.Color]::White
+    $word = if ($Count -eq 1) { 'This video is' } else { "$Count videos are" }
+    $label = New-Object Windows.Forms.Label
+    $label.Text = "$word for channel members. Log in with the browser where you already belong to that channel, and Video Beam will try again. Close Edge, Chrome, or Brave first. Firefox can stay open."
+    $label.SetBounds(16, 16, 428, 88)
+    $box = New-Object Windows.Forms.ComboBox
+    $box.DropDownStyle = [Windows.Forms.ComboBoxStyle]::DropDownList
+    $box.FlatStyle = [Windows.Forms.FlatStyle]::Flat
+    $box.Font = $script:FontUi
+    foreach ($browser in $list) { [void]$box.Items.Add([string]$browser.Name) }
+    $pick = 0
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        if ([string]$list[$i].Id -eq [string]$script:CookieBrowser) { $pick = $i }
+    }
+    $box.SelectedIndex = $pick
+    $box.SetBounds(16, 116, 428, 28)
+    $login = New-Button 'Log in' 'primary' 110 34
+    $skip = New-Button 'Not now' 'secondary' 110 34
+    $login.SetBounds(220, 168, 110, 34)
+    $skip.SetBounds(338, 168, 110, 34)
+    $form.Controls.Add($label)
+    $form.Controls.Add($box)
+    $form.Controls.Add($login)
+    $form.Controls.Add($skip)
+    $form.AcceptButton = $login
+    $form.CancelButton = $skip
+    $state = [pscustomobject]@{ Choice = '' }
+    $login.Add_Click({
+        # Keep the ids in their own list. Indexing a list stored on the
+        # window object joins every browser into one name.
+        $index = 0
+        if ($null -ne $box.SelectedIndex) { $index = [int]$box.SelectedIndex }
+        if ($index -ge 0 -and $index -lt $ids.Count) { $state.Choice = [string]$ids[$index] }
+        $form.Close()
+    }.GetNewClosure())
+    $skip.Add_Click({ $form.Close() }.GetNewClosure())
+    [void]$form.ShowDialog($script:Form)
+    return [string]$state.Choice
+}
+
+function Queue-MemberRetry([string[]]$Urls) {
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($url in @($Urls)) {
+        if (-not [string]::IsNullOrWhiteSpace($url)) { [void]$list.Add([string]$url) }
+    }
+    if ($list.Count -eq 0) { return $false }
+    $retry = [pscustomobject]@{
+        Key = 'video'
+        Urls = $list
+        Channels = 0
+        UseCookies = $true
+    }
+    $jobs = New-Object System.Collections.Generic.List[object]
+    foreach ($existing in @($script:Jobs)) { [void]$jobs.Add($existing) }
+    $at = [int]$script:JobPos
+    if ($at -lt 0) { $at = 0 }
+    if ($at -gt $jobs.Count) { $at = $jobs.Count }
+    $jobs.Insert($at, $retry)
+    $script:Jobs = $jobs.ToArray()
+    $taken = $list.Count
+    if ([int]$script:Failed -ge $taken) { $script:Failed -= $taken } else { $script:Failed = 0 }
+    $script:JobHadError = $false
+    $name = 'Microsoft Edge'
+    foreach ($browser in @(Get-LoginBrowsers)) {
+        if ([string]$browser.Id -eq [string]$script:CookieBrowser) { $name = [string]$browser.Name }
+    }
+    $noun = if ($taken -eq 1) { 'video' } else { 'videos' }
+    Write-Activity "Logging in with $name and trying the members-only $noun again." 'text'
+    Set-Status 'Logging in and trying again...' 'busy'
+    Set-Progress 0
+    try {
+        Start-NextJob
+        return $true
+    } catch {
+        Write-Activity ('Could not try that video again. ' + $_.Exception.Message) 'err'
+        $script:Failed += $taken
+        $script:JobHadError = $true
+        return $false
+    }
+}
+
+function Resume-LockedBrowser {
+    if (-not (Test-CookieDatabaseLocked)) { return $false }
+    $jobs = @($script:Jobs)
+    $job = $null
+    if ($script:JobPos -gt 0 -and $script:JobPos -le $jobs.Count) { $job = $jobs[$script:JobPos - 1] }
+    if (-not $job -or -not $job.UseCookies) { return $false }
+    $next = Get-NextOpenBrowser ([string]$script:CookieBrowser)
+    if ($null -eq $next) {
+        Write-Activity 'That browser is open, so its login could not be read. Close it completely, then download again.' 'warn'
+        $script:CookieBrowser = ''
+        $script:LoginDeclined = $true
+        Save-Settings
+        return $false
+    }
+    $script:CookieLockBrowser = [string]$script:CookieBrowser
+    $script:CookieLockSwitched = $true
+    $script:CookieBrowser = [string]$next.Id
+    Save-Settings
+    Write-Activity ("$($next.Name) can be read while it is open. Trying that login.") 'text'
+    return (Queue-MemberRetry @($job.Urls))
+}
+
+function Resume-MembersOnly {
+    $urls = @()
+    if ($script:MemberUrls) { $urls = @($script:MemberUrls.ToArray()) }
+    $script:MemberUrls = New-Object System.Collections.Generic.List[string]
+    $script:LastExtractUrl = ''
+    if ($urls.Count -eq 0) { return $false }
+    $usingCookies = $false
+    $jobs = @($script:Jobs)
+    if ($script:JobPos -gt 0 -and $script:JobPos -le $jobs.Count) {
+        $usingCookies = [bool]$jobs[$script:JobPos - 1].UseCookies
+    }
+    if ($usingCookies) {
+        if ($script:CookieLockSwitched) {
+            $closed = 'The first browser'
+            $tried = 'The other browser'
+            foreach ($browser in @(Get-LoginBrowsers)) {
+                if ([string]$browser.Id -eq [string]$script:CookieLockBrowser) { $closed = [string]$browser.Name }
+                if ([string]$browser.Id -eq [string]$script:CookieBrowser) { $tried = [string]$browser.Name }
+            }
+            Write-Activity "$tried is not signed in to that channel. Close $closed completely, then download again." 'warn'
+        } else {
+            Write-Activity 'The login could not open that members-only video.' 'warn'
+        }
+        $script:CookieBrowser = ''
+        $script:CookieLockSwitched = $false
+        $script:LoginDeclined = $true
+        Save-Settings
+        return $false
+    }
+    if ($script:LoginDeclined) { return $false }
+    $browsers = @(Get-LoginBrowsers)
+    if ($browsers.Count -eq 0) {
+        Write-Activity 'This video is for channel members. Sign in with Edge, Chrome, or Firefox, then download it again.' 'warn'
+        return $false
+    }
+    $choice = [string]$script:CookieBrowser
+    $known = $false
+    foreach ($browser in $browsers) {
+        if ([string]$browser.Id -eq $choice) { $known = $true }
+    }
+    if (-not $known) {
+        $choice = Show-MemberLogin -Count $urls.Count -Browsers $browsers
+        if ([string]::IsNullOrWhiteSpace($choice)) {
+            $script:LoginDeclined = $true
+            Write-Activity 'Left the members-only video for later.' 'dim'
+            return $false
+        }
+        $script:CookieBrowser = $choice
+        Save-Settings
+    }
+    return (Queue-MemberRetry $urls)
+}
+
+function Test-CookieDatabaseLocked {
+    if (-not $script:RecentRaw) { return $false }
+    foreach ($line in $script:RecentRaw) {
+        if ([string]$line -match 'Could not copy Chrome cookie database') { return $true }
+    }
+    return $false
+}
+
+function Select-NextOpenBrowser($Browsers, [string]$Current) {
+    foreach ($browser in @($Browsers)) {
+        $id = [string]$browser.Id
+        if ($id -eq 'firefox' -and $id -ne $Current) { return $browser }
+    }
+    foreach ($browser in @($Browsers)) {
+        $id = [string]$browser.Id
+        if ($id -ne $Current -and $id -ne 'edge' -and $id -ne 'chrome' -and $id -ne 'brave' -and $id -ne 'vivaldi' -and $id -ne 'opera') {
+            return $browser
+        }
+    }
+    return $null
+}
+
+function Get-NextOpenBrowser([string]$Current) {
+    return (Select-NextOpenBrowser (Get-LoginBrowsers) $Current)
 }
 
 function Test-DownloadRefused {
@@ -1370,16 +1643,21 @@ function Start-JobProcess($job) {
         $audioOnly = $true
     }
     $clipStamp = ''
+    $clipSection = ''
     $script:ClipPhase = ''
     $script:ClipSource = $null
     $script:ClipDuration = 0
     Remove-ClipTemp
     if ($script:ActiveClip -and $job.Key -ne 'collection') {
         $clipStamp = [string]$script:ActiveClip.Stamp
-        $script:ClipPhase = 'download'
+        $clipSection = [string]$script:ActiveClip.Section
     }
     $script:JobStarted = Get-Date
-    $argParts = Get-YtArguments -Key $job.Key -PlaylistFolders $script:FolderCheck.Checked -SkipExisting $script:SkipCheck.Checked -Destination $script:DownloadsDir -ArchiveFile $archive -BatchFile $script:BatchFile -Resolution (Get-SelectedResolution) -AudioOnly $audioOnly -ClipStamp $clipStamp -NoContinue:($script:ForbiddenRetries -gt 0)
+    $script:MemberUrls = New-Object System.Collections.Generic.List[string]
+    $script:LastExtractUrl = ''
+    $cookies = ''
+    if ($job.UseCookies) { $cookies = [string]$script:CookieBrowser }
+    $argParts = Get-YtArguments -Key $job.Key -PlaylistFolders $script:FolderCheck.Checked -SkipExisting $script:SkipCheck.Checked -Destination $script:DownloadsDir -ArchiveFile $archive -BatchFile $script:BatchFile -Resolution (Get-SelectedResolution) -AudioOnly $audioOnly -ClipStamp $clipStamp -ClipSection $clipSection -CookiesFromBrowser $cookies -NoContinue:($script:ForbiddenRetries -gt 0)
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $script:YtDlp
     $psi.Arguments = ConvertTo-CommandLine $argParts
@@ -1602,6 +1880,8 @@ function Finish-CurrentJob {
             }
         }
     }
+    if (Resume-LockedBrowser) { return }
+    if (Resume-MembersOnly) { return }
     if ($code -ne 0 -and -not $script:JobHadError) {
         $script:Failed++
         Write-Activity "The downloader stopped with an error (code $code)." 'err'
@@ -1859,6 +2139,11 @@ function Start-Download {
     $script:Failed = 0
     $script:CancelRequested = $false
     $script:ForbiddenRetries = 0
+    $script:LoginDeclined = $false
+    $script:CookieLockSwitched = $false
+    $script:CookieLockBrowser = ''
+    $script:MemberUrls = New-Object System.Collections.Generic.List[string]
+    $script:LastExtractUrl = ''
     $script:LivePercent = -1
     $script:Process = $null
     Set-Busy $true
@@ -1866,7 +2151,7 @@ function Start-Download {
     Write-Activity '--------' 'dim'
     Write-Activity 'Starting download.' 'text'
     if ($script:ActiveClip) {
-        Write-Activity ("Saving a clip from $($script:ActiveClip.StartLabel) to $($script:ActiveClip.EndLabel). The full video downloads first, then it is cut.") 'text'
+        Write-Activity ("Saving a clip from $($script:ActiveClip.StartLabel) to $($script:ActiveClip.EndLabel).") 'text'
     }
     if ($parsed.DuplicateCount -gt 0) {
         Write-Activity ("Left out $(Format-Count $parsed.DuplicateCount 'duplicate link').") 'dim'
@@ -1971,7 +2256,7 @@ function Get-HelpSections {
         },
         @{
             Title = 'Picture size and audio only'
-            Body = "Resolution is used when a video offers more than one picture size. Best available keeps the usual choice: the best MP4 that plays in ordinary video players. Pick a size such as 1080p or 720p to prefer that size. If the video does not offer it, the closest size that does exist is used. A video with only one size is downloaded as it is.`r`n`r`nAudio only, save as MP3 keeps the soundtrack and does not save a picture. The file is a high-quality MP3. Videos you already saved are not replaced.`r`n`r`nClip start and Clip end save part of one video. Type the time as m:ss, such as 1:30. For an hour or more, type 1:02:05. A plain number such as 90 means 90 seconds. Leave the start blank to begin at the beginning. Leave the end blank to continue to the end of the video. The times are used only when the box has one video link. A playlist or several links are saved in full, and the activity box says so. The full video downloads first, then the clip is cut to the times you typed. The clip's file name includes the times, so a full copy of that video stays where it is."
+            Body = "Resolution is used when a video offers more than one picture size. Best available keeps the usual choice: the best MP4 that plays in ordinary video players. Pick a size such as 1080p or 720p to prefer that size. If the video does not offer it, the closest size that does exist is used. A video with only one size is downloaded as it is.`r`n`r`nAudio only, save as MP3 keeps the soundtrack and does not save a picture. The file is a high-quality MP3. Videos you already saved are not replaced.`r`n`r`nClip start and Clip end save part of one video. Type the time as m:ss, such as 1:30. For an hour or more, type 1:02:05. A plain number such as 90 means 90 seconds. Leave the start blank to begin at the beginning. Leave the end blank to continue to the end of the video. The times are used only when the box has one video link. A playlist or several links are saved in full, and the activity box says so. Only that part is downloaded. The clip's file name includes the times, so a full copy of that video stays where it is."
         },
         @{
             Title = 'What is inside the MP4'
@@ -1983,7 +2268,7 @@ function Get-HelpSections {
         },
         @{
             Title = 'Progress, problems, and stopping'
-            Body = "The line under the buttons names the current video. The bar shows how much of that file has downloaded. The activity box lists saved files, skipped videos, and problems.`r`n`r`nShow detailed activity adds the downloader's own technical messages. Turn it on when a video will not download and you want the full reason.`r`n`r`nCancel, or the Esc key, stops the download. Videos that already finished stay in Downloads. A half-finished video continues the next time you download that link.`r`n`r`nPrivate, deleted, region-locked, or age-restricted videos are reported in the activity box, and the rest of the list continues. This program downloads publicly available videos. A video that asks for a login will usually fail."
+            Body = "The line under the buttons names the current video. The bar shows how much of that file has downloaded. The activity box lists saved files, skipped videos, and problems.`r`n`r`nShow detailed activity adds the downloader's own technical messages. Turn it on when a video will not download and you want the full reason.`r`n`r`nCancel, or the Esc key, stops the download. Videos that already finished stay in Downloads. A half-finished video continues the next time you download that link.`r`n`r`nPrivate, deleted, region-locked, or age-restricted videos are reported in the activity box, and the rest of the list continues. A members-only video asks you to log in with the browser where you belong to that channel, then tries that video again. Close Edge, Chrome, or Brave first. Firefox can stay open."
         },
         @{
             Title = 'Updates'
@@ -2665,6 +2950,10 @@ $settings = Load-Settings
 $script:DownloadsDir = Resolve-DownloadsFolder $settings.DownloadsFolder
 $script:SeenWelcome = [bool]$settings.SeenWelcome
 $script:UpdatePrompt = [string]$settings.UpdatePrompt
+$script:CookieBrowser = [string]$settings.CookieBrowser
+$script:LoginDeclined = $false
+$script:CookieLockSwitched = $false
+$script:CookieLockBrowser = ''
 
 $script:Form = New-Object Windows.Forms.Form
 $script:Form.Text = 'Video Beam'
@@ -3065,7 +3354,7 @@ Set-Tip $script:Log 'Saved files, skipped videos, and problems are listed here.'
 Set-Tip $script:ProgressTrack 'How much of the current file has been downloaded.'
 Set-Tip $script:StatusLabel 'What the program is doing right now.'
 Set-Tip $script:VersionLabel 'This copy of Video Beam.'
-Set-Tip $script:ClipStartBox 'Where the clip begins. Type 1:30 for one minute and 30 seconds. For an hour or more, type 1:02:05. 90 means 90 seconds. Leave this blank to start at the beginning. The full video downloads first, then the clip is cut. Used only when the box has one video link.'
+Set-Tip $script:ClipStartBox 'Where the clip begins. Type 1:30 for one minute and 30 seconds. For an hour or more, type 1:02:05. 90 means 90 seconds. Leave this blank to start at the beginning. Only that part is downloaded. Used only when the box has one video link.'
 Set-Tip $script:ClipEndBox 'Where the clip ends. Type 4:15 for four minutes and 15 seconds. Leave this blank to continue to the end of the video.'
 Set-Tip $script:ClipStartLabel 'Where the clip begins. The time is m:ss, such as 1:30.'
 Set-Tip $script:ClipEndLabel 'Where the clip ends. The time is m:ss, such as 4:15.'
@@ -3240,9 +3529,11 @@ function Invoke-SelfCheck {
     Assert-True ($videoLine.Contains('"E:\Youtube Downloads\downloads"')) "Path was not quoted: $videoLine"
     Assert-True (-not ($videoArgs -contains '-f')) 'Best resolution should not add a format filter'
     Assert-True ($videoArgs -contains '--download-archive') 'Skip existing did not use the history'
-    $clipArgs = Get-YtArguments -Key 'video' -PlaylistFolders $true -SkipExisting $true -Destination 'E:\Youtube Downloads\downloads' -ArchiveFile 'E:\Youtube Downloads\app\download-history.txt' -BatchFile 'C:\temp\list.txt' -ClipStamp '1m30s-3m00s'
-    Assert-True (-not ($clipArgs -contains '--download-sections')) 'A clip asked yt-dlp to cut during the download'
-    Assert-True (-not ($clipArgs -contains '--force-keyframes-at-cuts')) 'A clip asked ffmpeg to re-encode the download'
+    $clipArgs = Get-YtArguments -Key 'video' -PlaylistFolders $true -SkipExisting $true -Destination 'E:\Youtube Downloads\downloads' -ArchiveFile 'E:\Youtube Downloads\app\download-history.txt' -BatchFile 'C:\temp\list.txt' -ClipStamp '1m30s-3m00s' -ClipSection '*0:01:30-0:03:00'
+    Assert-True ($clipArgs -contains '--download-sections') 'A clip did not ask for the time range'
+    $sectionIndex = [array]::IndexOf($clipArgs, '--download-sections')
+    Assert-True ($sectionIndex -ge 0 -and $clipArgs[$sectionIndex + 1] -eq '*0:01:30-0:03:00') 'A clip used the wrong time range'
+    Assert-True (-not ($clipArgs -contains '--force-keyframes-at-cuts')) 'A clip re-encoded during the download'
     Assert-True (-not ($clipArgs -contains '--download-archive')) 'A clip used the full-video history'
     Assert-True ($clipArgs -contains '--force-overwrites') 'A clip did not replace its own file'
     Assert-True (-not ($clipArgs -contains '--no-continue')) 'The first clip attempt refused to resume'
@@ -3410,12 +3701,12 @@ function Invoke-SmokeTest {
     [IO.File]::WriteAllText((Join-Path $env:TEMP 'vd-log.txt'), $script:Log.Text)
     Assert-True ($script:Log.Text -match 'Paste a video or playlist link') 'Startup instructions were not in the activity box'
     Assert-True ($script:HelpBox.Text -match 'Where the files go') 'The guide was missing its folder section'
-    Assert-True ($script:HelpBox.Text -match 'full video downloads first') 'The guide still described the old clip download'
+    Assert-True ($script:HelpBox.Text -match 'Only that part is downloaded') 'The guide still said the full video downloads first'
     Assert-True ($script:HelpBox.Text -match 'Check for updates') 'The guide was missing updates'
     Assert-True ($script:CheckUpdateButton.Text -eq 'Check for updates') 'Check for updates was missing'
     Assert-True (-not $script:UpdateButton.Enabled) 'Update started enabled'
-    Assert-True ((Get-AppVersion) -eq '1.0.4') 'Version file was not 1.0.4'
-    Assert-True ($script:VersionLabel.Text -eq '1.0.4') 'The version was not shown'
+    Assert-True ((Get-AppVersion) -eq '1.0.5') 'Version file was not 1.0.5'
+    Assert-True ($script:VersionLabel.Text -eq '1.0.5') 'The version was not shown'
     Assert-True ($script:DonateButton.Text -eq 'Donate') 'Donate was missing'
     Assert-True ($script:ReportBugButton.Text -eq 'Report a bug') 'Report a bug was missing'
     Assert-True ($script:DonateButton.Parent -eq $script:Header) 'Donate is not in the header'
@@ -3510,6 +3801,35 @@ function Invoke-SmokeTest {
     Assert-True (Test-DownloadRefused) 'A 403 was not treated as a refusal'
     $script:RecentRaw.Clear()
     Assert-True (-not (Test-DownloadRefused)) 'An empty log was treated as a refusal'
+    Assert-True (Test-MembersOnlyLine 'ERROR: [youtube] abc: Join this channel to get access to members-only content like this video') 'A members-only error was missed'
+    Assert-True (-not (Test-MembersOnlyLine 'ERROR: [youtube] xyz: Video unavailable')) 'An ordinary failure looked members-only'
+    $script:MemberUrls = New-Object System.Collections.Generic.List[string]
+    $script:LastExtractUrl = ''
+    $script:Failed = 0
+    Receive-Line '[youtube] Extracting URL: https://www.youtube.com/watch?v=abc123'
+    Receive-Line 'ERROR: [youtube] abc123: Join this channel to get access to members-only content like this video, and other exclusive perks.'
+    Assert-True ($script:MemberUrls.Count -eq 1) 'The members-only video was not kept'
+    Assert-True ($script:MemberUrls[0] -eq 'https://www.youtube.com/watch?v=abc123') 'The members-only link was wrong'
+    $cookieArgs = Get-YtArguments -Key 'video' -PlaylistFolders $true -SkipExisting $true -Destination 'E:\Youtube Downloads\downloads' -ArchiveFile 'E:\Youtube Downloads\app\download-history.txt' -BatchFile 'C:\temp\list.txt' -CookiesFromBrowser 'edge'
+    Assert-True ($cookieArgs -contains '--cookies-from-browser' -and $cookieArgs -contains 'edge') 'A login was not passed to the downloader'
+    $browserPick = @(
+        [pscustomobject]@{ Id = 'edge'; Name = 'Microsoft Edge' },
+        [pscustomobject]@{ Id = 'firefox'; Name = 'Firefox' },
+        [pscustomobject]@{ Id = 'brave'; Name = 'Brave' }
+    )
+    Assert-True ((Get-LoginBrowserId $browserPick 0) -eq 'edge') 'The first login browser was not kept on its own'
+    Assert-True ((Get-LoginBrowserId $browserPick 2) -eq 'brave') 'The chosen login browser was mixed with the others'
+    $lockedNext = Select-NextOpenBrowser $browserPick 'edge'
+    Assert-True ([string]$lockedNext.Id -eq 'firefox') 'A locked Edge login did not try Firefox'
+    $lockedNone = Select-NextOpenBrowser @([pscustomobject]@{ Id = 'edge'; Name = 'Microsoft Edge' }) 'edge'
+    Assert-True ($null -eq $lockedNone) 'A locked login offered another Chromium browser'
+    $script:RecentRaw = New-Object System.Collections.Generic.List[string]
+    $script:RecentRaw.Add('ERROR: Could not copy Chrome cookie database. See https://github.com/yt-dlp/yt-dlp/issues/7271 for more info')
+    Assert-True (Test-CookieDatabaseLocked) 'A locked browser login was missed'
+    $script:RecentRaw.Clear()
+    Assert-True (-not (Test-CookieDatabaseLocked)) 'An empty log looked like a locked browser'
+    Assert-True ($script:HelpBox.Text -match 'members-only video asks you to log in') 'The guide was missing the members-only login'
+    Assert-True ($script:HelpBox.Text -match 'Firefox can stay open') 'The guide did not say Firefox can stay open'
     if ($script:HelpForm) { $script:HelpForm.Close() }
     $script:Form.Close()
     Write-Output 'SMOKE OK'
